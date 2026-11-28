@@ -90,19 +90,15 @@ h1, h2, h3 {
 # DOWNLOAD MODEL DARI GOOGLE DRIVE
 # ==========================================
 
+
 @st.cache_resource
 def load_model():
     if not os.path.exists(MODEL_PATH):
-        url = (
-            "https://drive.google.com/uc"
-            f"?export=download&id={MODEL_ID}"
-        )
 
         gdown.download(
-            url,
-            MODEL_PATH,
-            quiet=False,
-            fuzzy=True
+            id=MODEL_ID,
+            output=MODEL_PATH,
+            quiet=False
         )
 
     saved = joblib.load(MODEL_PATH)
