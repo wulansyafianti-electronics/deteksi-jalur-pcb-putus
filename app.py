@@ -35,56 +35,149 @@ FEATURE_COLUMNS = [
     "pixel_density"
 ]
 
+
 # ==========================================
 # DESAIN DASHBOARD
 # ==========================================
 
 st.markdown("""
 <style>
+
+/* ==========================================
+   BACKGROUND DAN WARNA UTAMA
+   ========================================== */
+
 .stApp {
-    background-color: #FCE7EF;
-    color: #3B2118;
+    background-color: #FCE7EF !important;
+    color: #3B2118 !important;
 }
+
+/* Area konten utama */
+[data-testid="stMain"] {
+    background-color: #FCE7EF !important;
+}
+
+/* ==========================================
+   SIDEBAR
+   ========================================== */
 
 [data-testid="stSidebar"] {
-    background-color: #3B2118;
-    color: white;
+    background-color: #3B2118 !important;
 }
 
-h1, h2, h3 {
-    color: #3B2118;
+/* Semua tulisan sidebar */
+[data-testid="stSidebar"] label,
+[data-testid="stSidebar"] p,
+[data-testid="stSidebar"] span,
+[data-testid="stSidebar"] h1,
+[data-testid="stSidebar"] h2,
+[data-testid="stSidebar"] h3,
+[data-testid="stSidebar"] [data-testid="stWidgetLabel"] {
+    color: #FFFFFF !important;
 }
+
+/* Tulisan nama file upload */
+[data-testid="stSidebar"] [data-testid="stFileUploader"] {
+    color: #FFFFFF !important;
+}
+
+/* ==========================================
+   TULISAN KONTEN UTAMA
+   ========================================== */
+
+.stApp h1,
+.stApp h2,
+.stApp h3,
+.stApp p,
+.stApp label,
+.stApp [data-testid="stMarkdown"] {
+    color: #3B2118 !important;
+}
+
+/* ==========================================
+   METRIC / ANGKA HASIL
+   ========================================== */
+
+[data-testid="stMetric"] {
+    background-color: #FFF5F8 !important;
+    border: 1px solid #E8AFC5 !important;
+    border-radius: 12px;
+    padding: 12px;
+}
+
+/* Angka seperti 79.00, 0, 12 */
+[data-testid="stMetricValue"],
+[data-testid="stMetricValue"] div {
+    color: #3B2118 !important;
+}
+
+/* Label metric */
+[data-testid="stMetricLabel"],
+[data-testid="stMetricLabel"] p {
+    color: #3B2118 !important;
+}
+
+/* ==========================================
+   HEADER DASHBOARD
+   ========================================== */
+
+.ribbon {
+    background-color: #F8C8DC !important;
+    border: 2px solid #111111;
+    border-radius: 18px;
+    padding: 18px;
+    margin-bottom: 12px;
+    color: #3B2118 !important;
+    font-weight: bold;
+}
+
+/* ==========================================
+   CARD CATATAN
+   ========================================== */
+
+.card {
+    background-color: #FFF5F8 !important;
+    border: 1px solid #E8AFC5;
+    border-radius: 16px;
+    padding: 18px;
+    color: #3B2118 !important;
+}
+
+/* ==========================================
+   BUTTON
+   ========================================== */
 
 .stButton > button {
-    background-color: #3B2118;
-    color: white;
+    background-color: #3B2118 !important;
+    color: #FFFFFF !important;
     border-radius: 12px;
     border: 2px solid #3B2118;
 }
 
 .stButton > button:hover {
-    background-color: #5A3428;
-    color: white;
+    background-color: #5A3428 !important;
+    color: #FFFFFF !important;
 }
 
-.ribbon {
-    background-color: #F8C8DC;
-    border: 2px solid #111111;
-    border-radius: 18px;
-    padding: 18px;
-    margin-bottom: 12px;
-    color: #3B2118;
-    font-weight: bold;
+/* ==========================================
+   TABEL HASIL
+   ========================================== */
+
+[data-testid="stDataFrame"] {
+    background-color: #FFF5F8 !important;
 }
 
-.card {
-    background-color: #FFF5F8;
-    border: 1px solid #E8AFC5;
-    border-radius: 16px;
-    padding: 18px;
+/* ==========================================
+   INFO DAN WARNING
+   ========================================== */
+
+[data-testid="stAlert"] {
+    border-radius: 12px;
 }
+
 </style>
 """, unsafe_allow_html=True)
+
 
 # ==========================================
 # DOWNLOAD MODEL DARI GOOGLE DRIVE
