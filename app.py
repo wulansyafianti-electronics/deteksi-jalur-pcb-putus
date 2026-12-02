@@ -1,5 +1,4 @@
-"""
-PCB Atelier — Deteksi Jalur PCB Putus dengan Segmentasi Citra
+"""PCB Atelier — Deteksi Jalur PCB Putus dengan Segmentasi Citra
 Dataset: DeepPCB (https://github.com/tangsanli5201/DeepPCB)
 Alur: pilih/unggah citra -> resize/normalisasi -> filtering/segmentasi -> ekstraksi fitur
       -> klasifikasi (RF / SVM) -> visualisasi & ekspor laporan
@@ -318,594 +317,385 @@ def judul(teks, sub=""):
 def note(html):
     st.markdown('<div class="note">%s</div>' % html, unsafe_allow_html=True)
 
-# =====================================================  MODEL  =====================================================
 
-# =====================================================
-# MEMUAT MODEL RANDOM FOREST
-# =====================================================
-
+# ===================================================== MODEL: COLAB TAHAP 12 =====================================================
 BASE = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(BASE, "models", "pcb_classifier.pkl")
+HIST = os.path.join(BASE, "histori.csv")
+MAKS_SISI = 640  # sama dengan Colab Tahap 10
 
-MODEL_PATH = os.path.join(
-    BASE,
-    "models",
-    "pcb_classifier.pkl"
-)
+FEATURE_COLUMNS = [
+    "area", "perimeter", "aspect_ratio", "extent", "solidity",
+    "mean_difference", "std_difference", "pixel_density"
+]
+LABELS = {0: "Other Defect", 1: "Open"}
+LABEL_COLORS = {0: (120, 130, 85), 1: (201, 70, 105)}
 
 @st.cache_resource
 def muat_model():
     if not os.path.exists(MODEL_PATH):
-        raise FileNotFoundError(
-            f"File model tidak ditemukan: {MODEL_PATH}. "
-            "Pastikan pcb_classifier.pkl sudah diunggah "
-            "ke folder models pada GitHub."
-        )
+        return None, None, "Model tidak ditemukan. Letakkan models/pcb_classifier.pkl di samping app.py."
+    try:
+        saved = joblib.load(MODEL_PATH)
+        if not isinstance(saved, dict) or "model" not in saved or "feature_columns" not in saved:
+            return None, None, "Format model harus dictionary berisi 'model' dan 'feature_columns'."
+        model = saved["model"]
+        columns = list(saved["feature_columns"])
+        if columns != FEATURE_COLUMNS:
+            return model, columns, "Urutan fitur model berbeda dari Colab Tahap 11. Latih ulang dan ekspor model."
+        return model, columns, None
+    except Exception as exc:
+        return None, None, "Gagal memuat model: %s" % exc
 
-    data_model = joblib.load(MODEL_PATH)
+M, MODEL_FEATURES, MODEL_ERROR = muat_model()
 
-    # Model disimpan sebagai dictionary pada notebook Tahap 12
-    if isinstance(data_model, dict):
-        model = data_model["model"]
-        feature_columns = data_model["feature_columns"]
-    else:
-        raise ValueError(
-            "Format file model tidak sesuai. "
-            "Model harus berupa dictionary berisi "
-            "'model' dan 'feature_columns'."
-        )
-
-    return model, feature_columns
-
-
-M, FEATURE_COLUMNS = muat_model()
-# =====================================================  PENGOLAHAN CITRA  =====================================================
-
-
+# ===================================================== PENGOLAHAN CITRA: IDENTIK DENGAN COLAB =====================================================
 def minmax(a):
     a = a.astype(np.float64)
     return (a - a.min()) / (a.max() - a.min() + 1e-9)
 
+def preprocess_pair(template, tested):
+    """Colab Tahap 10: grayscale -> resize max 640 -> Gaussian -> absdiff -> Otsu -> opening -> closing."""
+    if template.shape != tested.shape:
+        tested = cv2.resize(tested, (template.shape[1], template.shape[0]), interpolation=cv2.INTER_AREA)
+    h, w = template.shape
+    scale = min(1.0, 640.0 / max(h, w))
+    if scale < 1:
+        nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+        template = cv2.resize(template, (nw, nh), interpolation=cv2.INTER_AREA)
+        tested = cv2.resize(tested, (nw, nh), interpolation=cv2.INTER_AREA)
 
-def ekstrak_box(test, temp, x1, y1, x2, y2, pad=10):
-    c_test = test[max(y1 - pad, 0):y2 + pad, max(x1 - pad, 0):x2 + pad]
-    c_temp = temp[max(y1 - pad, 0):y2 + pad, max(x1 - pad, 0):x2 + pad]
-    n_test, n_temp = minmax(c_test), minmax(c_temp)
-    D = np.abs(n_test - n_temp)
-    G = cv2.GaussianBlur(D, (5, 5), 0)
-    G8 = (G * 255).astype(np.uint8)
-    _, mask = cv2.threshold(G8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask)
-    if n > 1:
-        k = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
-        mask = (lab == k).astype(np.uint8) * 255
-    luas = float(np.sum(mask > 0))
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    keliling = cv2.arcLength(max(cnts, key=cv2.contourArea), True) if cnts else 0.0
+    a_blur = cv2.GaussianBlur(template, (5, 5), 0)
+    b_blur = cv2.GaussianBlur(tested, (5, 5), 0)
+    diff = cv2.absdiff(a_blur, b_blur)
+    threshold, binary = cv2.threshold(diff, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    opened = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+    cleaned = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, kernel)
+    return template, tested, diff, binary, opened, cleaned, float(threshold)
+
+def features_from_box(mask, diff, box):
+    """Delapan fitur yang sama persis dengan Colab Tahap 11."""
+    x1, y1, x2, y2 = box
     h, w = mask.shape
-    rasio = w / h
-    bulat = 4 * np.pi * luas / (keliling ** 2 + 1e-9)
-    area_sel = D[mask > 0] if luas > 0 else np.array([0.0])
-    mean_D, std_D, max_D = area_sel.mean(), area_sel.std(), D.max()
-    mean_T, std_T = n_test.mean(), n_test.std()
-    hu = cv2.HuMoments(cv2.moments(mask)).flatten()
-    hu = -np.sign(hu) * np.log10(np.abs(hu) + 1e-30)
-    gx = cv2.Sobel(n_test, cv2.CV_64F, 1, 0, ksize=3)
-    gy = cv2.Sobel(n_test, cv2.CV_64F, 0, 1, ksize=3)
-    grad = np.sqrt(gx ** 2 + gy ** 2)
-    mean_g, std_g = grad.mean(), grad.std()
-    kecil = cv2.resize((n_test * 255).astype(np.uint8), (32, 32))
-    h_vec = hog(kecil, orientations=8, pixels_per_cell=(16, 16), cells_per_block=(1, 1))
-    return np.concatenate([[luas, keliling, rasio, bulat, mean_D, std_D, max_D,
-                            mean_T, std_T, mean_g, std_g], hu, h_vec])
-
-
-def proses(test, temp, min_area, merge, thr):
-    Nt, Nm = minmax(test), minmax(temp)
-    D = np.abs(Nt - Nm)
-    G = cv2.GaussianBlur(D, (5, 5), 0)
-    G8 = (G * 255).astype(np.uint8)
-    if thr is None:
-        t, m = cv2.threshold(G8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    x1 = max(0, min(int(x1), w - 1)); x2 = max(x1 + 1, min(int(x2), w))
+    y1 = max(0, min(int(y1), h - 1)); y2 = max(y1 + 1, min(int(y2), h))
+    roi = mask[y1:y2, x1:x2]
+    droi = diff[y1:y2, x1:x2]
+    contours, _ = cv2.findContours(roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    area = float(cv2.countNonZero(roi))
+    perimeter = float(sum(cv2.arcLength(c, True) for c in contours))
+    box_area = float(max(1, (x2 - x1) * (y2 - y1)))
+    if contours:
+        cmax = max(contours, key=cv2.contourArea)
+        hull_area = float(cv2.contourArea(cv2.convexHull(cmax)))
+        solidity = float(cv2.contourArea(cmax) / hull_area) if hull_area else 0.0
     else:
-        t, m = cv2.threshold(G8, thr, 255, cv2.THRESH_BINARY)
-    mo = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    mm = cv2.dilate(mo, np.ones((merge, merge), np.uint8))
-    n, lab, st_, _ = cv2.connectedComponentsWithStats(mm)
+        solidity = 0.0
+    width, height = float(x2 - x1), float(y2 - y1)
+    return {
+        "area": area,
+        "perimeter": perimeter,
+        "aspect_ratio": width / height if height else 0.0,
+        "extent": area / box_area,
+        "solidity": solidity,
+        "mean_difference": float(np.mean(droi)) if droi.size else 0.0,
+        "std_difference": float(np.std(droi)) if droi.size else 0.0,
+        "pixel_density": area / box_area
+    }
+
+def proses(test, temp, min_area, merge, thr=None):
+    # Test/template sudah grayscale; proses resize & preprocessing sama dengan Colab.
+    temp, test, diff, binary, opened, cleaned, otsu_value = preprocess_pair(temp, test)
+    if thr is not None:
+        # Colab training memakai Otsu otomatis. Manual threshold hanya mengubah
+        # kandidat visual; fitur tetap memakai mask Otsu agar kompatibel dengan model.
+        _, candidate_mask = cv2.threshold(diff, int(thr), 255, cv2.THRESH_BINARY)
+        candidate_mask = cv2.morphologyEx(candidate_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        candidate_mask = cv2.morphologyEx(candidate_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    else:
+        candidate_mask = cleaned
+
+    merge = max(1, int(merge))
+    merged = cv2.dilate(candidate_mask, np.ones((merge, merge), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
     H, W = test.shape
     boxes = []
     for i in range(1, n):
-        x, y, w, h, a = st_[i]
-        if a >= min_area:
-            boxes.append((max(x, 0), max(y, 0), min(x + w, W), min(y + h, H)))
-    gx = cv2.Sobel(Nt, cv2.CV_64F, 1, 0, ksize=3)
-    gy = cv2.Sobel(Nt, cv2.CV_64F, 0, 1, ksize=3)
-    grad = np.sqrt(gx ** 2 + gy ** 2)
-    return dict(Nt=Nt, Nm=Nm, D=D, G=G, G8=G8, t=float(t), m=m, mo=mo, mm=mm, grad=grad, boxes=boxes)
-
+        x, y, w, h, area = stats[i]
+        if area >= int(min_area):
+            boxes.append((max(0, x), max(0, y), min(x + w, W), min(y + h, H)))
+    boxes.sort(key=lambda b: (b[1], b[0]))
+    return dict(test=test, temp=temp, diff=diff, binary=binary, opened=opened,
+                cleaned=cleaned, candidate_mask=candidate_mask, t=otsu_value, boxes=boxes)
 
 def baca_upload(f):
-    return cv2.imdecode(np.frombuffer(f.read(), np.uint8), 0)
+    return cv2.imdecode(np.frombuffer(f.getvalue(), np.uint8), cv2.IMREAD_GRAYSCALE)
 
-
-def resize_maks(img, maks=MAKS_SISI):
+def resize_maks(img, maks=640):
     h, w = img.shape[:2]
-    s = maks / max(h, w)
-    return cv2.resize(img, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else img
-
-
-def png_bytes(rgb):
-    ok, buf = cv2.imencode('.png', cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    return buf.tobytes()
-
-
-def gray2rgb(a01):
-    return cv2.cvtColor((np.clip(a01, 0, 1) * 255).astype(np.uint8), cv2.COLOR_GRAY2RGB)
-
-
-def warnai(a01, cmap):
-    return (cmap(np.clip(a01, 0, 1))[:, :, :3] * 255).astype(np.uint8)
-
-
-def prediksi(test, temp, box, model_name):
-    f = ekstrak_box(test, temp, *box)
-    if model_name == "Random Forest":
-        p = M['rf'].predict_proba([f])[0]
-        cls = M['rf'].classes_
-    else:
-        p = M['svm'].predict_proba([(f - M['mu']) / M['sd']])[0]
-        cls = M['svm'].classes_
-    return f, p, cls
-
-
-def gambar_kotak(base_gray, items, label_on=True, tebal=2):
-    img = cv2.cvtColor(base_gray, cv2.COLOR_GRAY2RGB)
-    for h in items:
-        x1, y1, x2, y2 = h['box']
-        w = WARNA[h['jenis']]
-        cv2.rectangle(img, (x1, y1), (x2, y2), w, tebal)
-        if label_on:
-            txt = "%d %s" % (h['no'], h['jenis'])
-            (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, .45, 1)
-            ty = max(y1 - 4, th + 4)
-            cv2.rectangle(img, (x1, ty - th - 4), (x1 + tw + 6, ty + 2), w, -1)
-            cv2.putText(img, txt, (x1 + 3, ty - 1), cv2.FONT_HERSHEY_SIMPLEX, .45, (255, 253, 248), 1, cv2.LINE_AA)
+    scale = min(1.0, float(maks) / max(h, w))
+    if scale < 1:
+        return cv2.resize(img, (max(1, int(w*scale)), max(1, int(h*scale))), interpolation=cv2.INTER_AREA)
     return img
 
+def prediksi(test, temp, diff, binary, box):
+    feat = features_from_box(binary, diff, box)
+    row = pd.DataFrame([[feat[k] for k in FEATURE_COLUMNS]], columns=FEATURE_COLUMNS)
+    row = row.replace([np.inf, -np.inf], np.nan).fillna(0)
+    probs = M.predict_proba(row)[0]
+    classes = np.asarray(M.classes_, dtype=int)
+    ix = int(np.argmax(probs))
+    label = int(classes[ix])
+    confidence = float(probs[ix])
+    return feat, probs, classes, label, confidence
+
+def gambar_hasil(base_gray, items, label_on=True):
+    img = cv2.cvtColor(base_gray, cv2.COLOR_GRAY2RGB)
+    for h in items:
+        x1, y1, x2, y2 = h["box"]
+        color = LABEL_COLORS[h["label"]]
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+        if label_on:
+            text = "%d %s" % (h["no"], LABELS[h["label"]])
+            cv2.putText(img, text, (x1, max(y1-5, 15)), cv2.FONT_HERSHEY_SIMPLEX, .42, color, 1, cv2.LINE_AA)
+    return img
 
 def zoom(gray, box, pad=8, size=150):
-    """Potongan persegi seragam di sekitar kotak cacat (untuk kartu)."""
     x1, y1, x2, y2 = box
-    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-    r = max(x2 - x1, y2 - y1) // 2 + pad
-    H, W = gray.shape
+    cx, cy = (x1+x2)//2, (y1+y2)//2
+    r = max(x2-x1, y2-y1)//2 + pad
     pg = cv2.copyMakeBorder(gray, r, r, r, r, cv2.BORDER_CONSTANT, value=255)
-    crop = pg[cy:cy + 2 * r, cx:cx + 2 * r]
+    crop = pg[cy:cy+2*r, cx:cx+2*r]
     return cv2.resize(crop, (size, size), interpolation=cv2.INTER_NEAREST)
 
+def png_bytes(rgb):
+    ok, buf = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    return buf.tobytes()
 
-def fig_png(fig):
-    b = io.BytesIO()
-    fig.savefig(b, format='png', dpi=150, bbox_inches='tight', transparent=True)
-    plt.close(fig)
-    return b.getvalue()
+def csv_bytes(df):
+    return df.to_csv(index=False).encode("utf-8-sig")
 
-
-# =====================================================  SIDEBAR  =====================================================
+# ===================================================== SIDEBAR — tema asli dipertahankan =====================================================
 with st.sidebar:
-    st.markdown('<div class="side-logo">%s<div class="n">PCB Atelier</div><div class="s">panel pengaturan</div></div>'
-                % bow_svg(52, 34), unsafe_allow_html=True)
+    st.markdown('<div class="side-logo">%s<div class="n">PCB Atelier</div><div class="s">panel pengaturan</div></div>' % bow_svg(52, 34), unsafe_allow_html=True)
     st.markdown('<div class="side-sec">✿ Model</div>', unsafe_allow_html=True)
-    model_pilih = st.radio("Model klasifikasi", ["Random Forest", "SVM"], horizontal=True)
+    st.radio("Model klasifikasi", ["Random Forest · Open vs Other Defect"], index=0)
     st.markdown('<div class="side-sec">✿ Segmentasi</div>', unsafe_allow_html=True)
-    otsu = st.toggle("Ambang otomatis (Otsu)", value=True)
-    thr_val = st.slider("Ambang selisih manual (0–255)", 0, 255, 47, disabled=otsu)
-    min_area = st.slider("Luas minimum cacat (piksel)", 10, 300, 60)
-    merge = st.slider("Gabungkan potongan dekat (piksel)", 1, 25, 9)
+    min_area = st.slider("Luas minimum cacat (piksel)", 1, 500, 8)
+    merge = st.slider("Gabungkan potongan dekat (piksel)", 1, 25, 5)
     st.markdown('<div class="side-sec">✿ Tampilan</div>', unsafe_allow_html=True)
-    kelas_tampil = st.multiselect("Kelas yang ditampilkan", URUT, default=URUT)
     label_on = st.toggle("Label pada gambar", value=True)
-    st.markdown('<div class="note"><b>Cara pakai</b><br>1. Pilih contoh DeepPCB atau unggah test + template.<br>'
-                '2. Lihat <i>Asli vs Proses</i>.<br>3. Cek <i>Lokasi Jalur Putus</i>.<br>'
-                '4. Simpan ke histori, lalu unduh laporan.</div>', unsafe_allow_html=True)
-    st.markdown('<div class="note" style="text-align:center"><b>Prototipe indikatif</b><br>bukan sertifikasi alat</div>',
-                unsafe_allow_html=True)
+    st.markdown('<div class="note"><b>Cara pakai</b><br>1. Unggah gambar test dan template PCB bagus.<br>2. Periksa hasil segmentasi.<br>3. Lihat prediksi Open vs Other Defect.<br>4. Simpan hasil ke histori atau unduh laporan.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="note" style="text-align:center"><b>Prototipe indikatif</b><br>bukan sertifikasi alat</div>', unsafe_allow_html=True)
 
-# =====================================================  HERO  =====================================================
+# ===================================================== HERO & SOURCE =====================================================
 st.markdown('<div class="hero">%s</div>' % hero_svg(), unsafe_allow_html=True)
-
-# =====================================================  SUMBER GAMBAR  =====================================================
 judul("Pilih atau unggah citra", "pasangan citra test (yang diperiksa) dan template (PCB bagus)")
-src_l, src_r = st.columns([1.05, 1], gap="large")
+col1, col2 = st.columns([1.05, 1], gap="large")
 test = temp = None
 nama = ""
-with src_l:
-    mode = st.radio("Sumber gambar", ["Contoh dari DeepPCB", "Unggah sendiri"], horizontal=True)
-    if mode == "Unggah sendiri":
-        f1 = st.file_uploader("PCB yang diperiksa (test)", type=['jpg', 'jpeg', 'png'])
-        f2 = st.file_uploader("Template (PCB bagus)", type=['jpg', 'jpeg', 'png'])
-        if f1 and f2:
-            test, temp, nama = resize_maks(baca_upload(f1)), resize_maks(baca_upload(f2)), f1.name
-    else:
-        dfc = pd.read_csv(os.path.join(BASE, 'df_contoh.csv'), dtype={'id': str})
-        pilih = st.selectbox("Pilih contoh citra", dfc['id'].unique())
-        r = dfc[dfc['id'] == pilih].iloc[0]
-        test = cv2.imread(os.path.join(BASE, r['test']), 0)
-        temp = cv2.imread(os.path.join(BASE, r['temp']), 0)
-        nama = str(pilih)
-    note("Dataset: <b>DeepPCB</b> (tangsanli5201/DeepPCB). Citra unggahan di-resize ke sisi maks %d px, "
-         "lalu dinormalisasi min-max ke [0, 1]." % MAKS_SISI)
-with src_r:
+with col1:
+    f1 = st.file_uploader("PCB yang diperiksa (test)", type=["jpg", "jpeg", "png"])
+    f2 = st.file_uploader("Template (PCB bagus)", type=["jpg", "jpeg", "png"])
+    if f1 and f2:
+        test = baca_upload(f1)
+        temp = baca_upload(f2)
+        nama = f1.name
+    note("Dataset: <b>DeepPCB</b>. Citra disamakan ukurannya, lalu sisi terpanjang dibatasi 640 px sesuai Colab Tahap 10.")
+with col2:
     if test is not None and temp is not None:
         a, b = st.columns(2)
-        a.image(test, caption="Test · %s" % nama, width='stretch')
-        b.image(temp, caption="Template", width='stretch')
+        a.image(test, caption="Test · %s" % nama, use_container_width=True)
+        b.image(temp, caption="Template PCB bagus", use_container_width=True)
     else:
         note("Unggah <b>dua</b> gambar (test + template) untuk mulai. 🌸")
 
-# =====================================================  PROSES  =====================================================
+if MODEL_ERROR:
+    st.warning(MODEL_ERROR)
+    st.info("File model yang diperlukan: models/pcb_classifier.pkl — hasil ekspor Google Colab Tahap 12.")
+else:
+    st.success("Random Forest siap · 8 fitur matematika · label 0 Other Defect / 1 Open")
+
+# ===================================================== PROCESS =====================================================
 hasil, P, tampil = [], None, None
 if test is not None and temp is not None:
-    if temp.shape != test.shape:
-        temp = cv2.resize(temp, (test.shape[1], test.shape[0]))
-    P = proses(test, temp, min_area, merge, None if otsu else thr_val)
-    for i, box in enumerate(P['boxes'], 1):
-        f, p, cls = prediksi(test, temp, box, model_pilih)
-        k = int(cls[np.argmax(p)])
-        hasil.append(dict(no=i, box=box, kode=k, jenis=NAMA[k], conf=float(p.max()), prob=p, cls=cls, fitur=f))
-hasil_v = [h for h in hasil if h['jenis'] in kelas_tampil]
-opens = [h for h in hasil if h['jenis'] == 'open']
-if P is not None:
-    tampil = gambar_kotak(test, hasil_v, label_on)
+    P = proses(test, temp, min_area, merge)
+    if M is not None and MODEL_ERROR is None:
+        for i, box in enumerate(P["boxes"], 1):
+            feat, prob, cls, label, conf = prediksi(test, temp, P["diff"], P["binary"], box)
+            hasil.append(dict(no=i, box=box, label=label, jenis=LABELS[label],
+                             conf=conf, prob=prob, cls=cls, fitur=feat))
+    tampil = gambar_hasil(P["test"], hasil, label_on) if hasil else cv2.cvtColor(P["test"], cv2.COLOR_GRAY2RGB)
 
-# stepper alur sistem
-langkah = ["Unggah", "Resize & normalisasi", "Segmentasi", "Fitur bentuk", "Klasifikasi", "Visualisasi & laporan"]
-on = 6 if P is not None else (1 if (test is not None or mode == "Unggah sendiri") else 0)
+opens = [h for h in hasil if h["label"] == 1]
+others = [h for h in hasil if h["label"] == 0]
+steps = ["Unggah", "Resize & normalisasi", "Segmentasi", "Fitur bentuk", "Klasifikasi", "Visualisasi & laporan"]
+on = 6 if P is not None else 0
 st.markdown('<div class="flow">' + '<span class="ar">❀</span>'.join(
-    '<span class="st%s"><i>%d</i>%s</span>' % (' on' if i < on else '', i + 1, s) for i, s in enumerate(langkah)) + '</div>',
-    unsafe_allow_html=True)
+    '<span class="st%s"><i>%d</i>%s</span>' % (" on" if i < on else "", i+1, s)
+    for i, s in enumerate(steps)) + '</div>', unsafe_allow_html=True)
 
-# KPI cameo
 if P is not None:
-    conf = "%.1f%%" % (100 * np.mean([h['conf'] for h in hasil])) if hasil else "–"
+    conf = "%.1f%%" % (100*np.mean([h["conf"] for h in hasil])) if hasil else "–"
     st.markdown(
         '<div class="cameos">'
         '<div class="cameo"><div class="v">%d</div><div class="k">kandidat cacat</div></div>'
         '<div class="cameo alert"><div class="v">%d</div><div class="k">dugaan jalur putus</div></div>'
         '<div class="cameo"><div class="v">%s</div><div class="k">keyakinan rata-rata</div></div>'
-        '<div class="cameo"><div class="v">%.1f%%</div><div class="k">akurasi %s</div></div>'
-        '</div>' % (len(hasil), len(opens), conf, 100 * M['acc'][model_pilih], 'RF' if model_pilih == 'Random Forest' else 'SVM'),
-        unsafe_allow_html=True)
+        '<div class="cameo"><div class="v">8</div><div class="k">fitur model</div></div>'
+        '</div>' % (len(P["boxes"]), len(opens), conf), unsafe_allow_html=True)
 
 st.write("")
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["🔍 Asli vs Proses", "✂ Lokasi Jalur Putus", "🎀 Hasil Prediksi",
-                                               "∑ Matematika", "✦ Evaluasi Model", "💌 Histori & Laporan"])
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    "🔍 Asli vs Proses", "✂ Lokasi Jalur Putus", "🎀 Hasil Prediksi",
+    "∑ Matematika", "✦ Evaluasi Model", "💌 Histori & Laporan"
+])
 
-# ---------------- TAB 1 : ASLI VS PROSES ----------------
 with tab1:
     if P is None:
-        note("Pilih atau unggah sepasang gambar (test + template) dulu ya 🌸")
+        note("Unggah sepasang citra test + template untuk melihat tahapan proses.")
     else:
-        judul("Citra asli vs hasil proses", "selisih → Gaussian → ambang → morfologi → deteksi")
-        heat = warnai(P['G8'] / 255.0 / max(P['G8'].max() / 255.0, 1e-9), CMAP_HEAT)
-        over = cv2.addWeighted(cv2.cvtColor(test, cv2.COLOR_GRAY2RGB), 0.5, heat, 0.5, 0)
-        mask_rgb = np.full((*P['mo'].shape, 3), (251, 247, 236), np.uint8)
-        mask_rgb[P['mo'] > 0] = (201, 99, 126)
+        judul("Citra asli vs hasil proses", "selisih → Gaussian → ambang Otsu → morfologi")
+        heat = warnai(P["diff"] / (P["diff"].max() + 1e-9), CMAP_HEAT)
         a, b, c = st.columns(3)
-        a.image(test, caption="① Test (asli)", width='stretch')
-        b.image(temp, caption="② Template (asli)", width='stretch')
-        c.image(heat, caption="③ Heatmap |Test − Template|", width='stretch')
-        d, e, f_ = st.columns(3)
-        d.image(over, caption="④ Heatmap di atas test", width='stretch')
-        e.image(mask_rgb, caption="⑤ Mask cacat (ambang + morfologi)", width='stretch')
-        f_.image(tampil, caption="⑥ Hasil deteksi + prediksi", width='stretch')
-        st.markdown('<div class="legend">' + ''.join('<span><b style="background:%s"></b>%s</span>' % (HEX[k], k) for k in URUT)
-                    + '</div>', unsafe_allow_html=True)
-        st.caption("Ambang yang dipakai: t = %.0f (%s) · ukuran citra %d×%d px"
-                   % (P['t'], "Otsu otomatis" if otsu else "manual", test.shape[1], test.shape[0]))
+        a.image(P["test"], caption="① Test grayscale", use_container_width=True)
+        b.image(P["temp"], caption="② Template grayscale", use_container_width=True)
+        c.image(P["diff"], caption="③ Absolute difference", use_container_width=True)
+        d, e, f = st.columns(3)
+        d.image(P["binary"], caption="④ Otsu threshold (mask fitur)", use_container_width=True)
+        e.image(P["cleaned"], caption="⑤ Opening + closing", use_container_width=True)
+        f.image(tampil, caption="⑥ Hasil kandidat + prediksi", use_container_width=True)
+        st.caption("Threshold Otsu: %.0f · ukuran citra %d×%d px" % (P["t"], P["test"].shape[1], P["test"].shape[0]))
 
-# ---------------- TAB 2 : LOKASI JALUR PUTUS ----------------
 with tab2:
     if P is None:
         note("Belum ada gambar yang diuji 🌸")
     else:
-        judul("Lokasi dugaan jalur putus", "fokus kelas <b>open</b> sesuai judul proyek")
+        judul("Lokasi dugaan jalur putus", "kotak merah mawar menandai prediksi Open")
         if opens:
-            st.markdown('<div class="open-hero"><div class="big">%d</div><div class="txt"><b>titik dugaan jalur putus</b> ditemukan '
-                        'pada citra <i>%s</i>. Kotak merah mawar menandai lokasi; tanda silang di tengah adalah titik pusatnya.'
-                        '</div></div>' % (len(opens), nama), unsafe_allow_html=True)
+            st.markdown('<div class="open-hero"><div class="big">%d</div><div class="txt"><b>dugaan jalur putus</b> ditemukan. Other Defect bukan PCB normal.</div></div>' % len(opens), unsafe_allow_html=True)
         else:
-            st.markdown('<div class="open-hero"><div class="big">0</div><div class="txt">Tidak ada dugaan <b>jalur putus</b> '
-                        'pada citra ini. %s</div></div>'
-                        % (("Cacat lain yang terdeteksi: " + ", ".join("%s × %d" % kv for kv in Counter(h['jenis'] for h in hasil).items()))
-                           if hasil else "Tidak ada kandidat cacat sama sekali."), unsafe_allow_html=True)
-        # visual: citra redup + mask merah di area open
-        base = cv2.cvtColor(test, cv2.COLOR_GRAY2RGB).astype(np.float32)
-        base = (base * .55 + np.array([251, 247, 236]) * .45).astype(np.uint8)
+            st.markdown('<div class="open-hero"><div class="big">0</div><div class="txt">Tidak ada kandidat yang diprediksi <b>Open</b> pada pemeriksaan ini.</div></div>', unsafe_allow_html=True)
+        base = cv2.cvtColor(P["test"], cv2.COLOR_GRAY2RGB)
         for h in opens:
-            x1, y1, x2, y2 = h['box']
-            roi = P['mo'][y1:y2, x1:x2] > 0
-            sub = base[y1:y2, x1:x2]
-            sub[roi] = (sub[roi] * .3 + np.array([201, 70, 105]) * .7).astype(np.uint8)
-            cv2.rectangle(base, (x1 - 3, y1 - 3), (x2 + 3, y2 + 3), (201, 70, 105), 3)
-            cx_, cy_ = (x1 + x2) // 2, (y1 + y2) // 2
-            cv2.drawMarker(base, (cx_, cy_), (95, 107, 51), cv2.MARKER_CROSS, 18, 2)
-            cv2.putText(base, "#%d" % h['no'], (x1, max(y1 - 8, 14)), cv2.FONT_HERSHEY_SIMPLEX, .55, (142, 47, 76), 2, cv2.LINE_AA)
-        L, R = st.columns([1.25, 1], gap="large")
-        L.image(base, caption="Peta lokasi dugaan jalur putus", width='stretch')
+            x1,y1,x2,y2 = h["box"]
+            cv2.rectangle(base, (x1,y1), (x2,y2), LABEL_COLORS[1], 3)
+            cv2.drawMarker(base, ((x1+x2)//2,(y1+y2)//2), LABEL_COLORS[1], cv2.MARKER_CROSS, 16, 2)
+        L, R = st.columns([1.25,1], gap="large")
+        L.image(base, caption="Peta lokasi dugaan jalur putus", use_container_width=True)
         with R:
             if opens:
-                dfo = pd.DataFrame([{'#': h['no'], 'pusat x': (h['box'][0] + h['box'][2]) // 2,
-                                     'pusat y': (h['box'][1] + h['box'][3]) // 2,
-                                     'lebar': h['box'][2] - h['box'][0], 'tinggi': h['box'][3] - h['box'][1],
-                                     'keyakinan %': round(h['conf'] * 100, 1)} for h in opens])
-                st.dataframe(dfo, width='stretch', hide_index=True)
-                cols = st.columns(3)
-                for i, h in enumerate(opens[:6]):
-                    crop = zoom(test, h['box'], pad=12, size=180)
-                    cols[i % 3].image(crop, caption="Zoom #%d" % h['no'], width='stretch')
-                st.download_button("⬇ Koordinat jalur putus (CSV)", dfo.to_csv(index=False), "lokasi_jalur_putus.csv")
+                dfo = pd.DataFrame([{
+                    "#": h["no"], "pusat x": (h["box"][0]+h["box"][2])//2,
+                    "pusat y": (h["box"][1]+h["box"][3])//2,
+                    "lebar": h["box"][2]-h["box"][0], "tinggi": h["box"][3]-h["box"][1],
+                    "keyakinan %": round(h["conf"]*100,1)
+                } for h in opens])
+                st.dataframe(dfo, use_container_width=True, hide_index=True)
+                st.download_button("⬇ Koordinat jalur putus (CSV)", csv_bytes(dfo), "lokasi_jalur_putus.csv")
             else:
-                note("Coba contoh lain, turunkan <b>luas minimum</b>, atau ubah ambang di sidebar bila menurut Anda "
-                     "ada jalur putus yang terlewat.")
-            note("Koordinat dalam piksel dengan titik (0, 0) di pojok kiri atas citra.")
+                note("Tidak ada prediksi Open. Periksa kembali pasangan template/test dan parameter segmentasi.")
+            note("Koordinat piksel: titik (0, 0) berada di pojok kiri atas citra.")
 
-# ---------------- TAB 3 : HASIL PREDIKSI ----------------
 with tab3:
     if P is None:
         note("Belum ada gambar yang diuji 🌸")
+    elif MODEL_ERROR:
+        note("Model belum sesuai. Ekspor ulang model dari Colab Tahap 12.")
     elif not hasil:
-        st.info("Tidak ada kandidat cacat. Coba kecilkan luas minimum di sidebar.")
+        note("Tidak ditemukan kandidat dengan luas minimum saat ini.")
     else:
-        judul("Hasil prediksi per kandidat", "%d kandidat · ditampilkan %d sesuai filter kelas" % (len(hasil), len(hasil_v)))
-        st.markdown(" ".join('<span class="chip c" style="--c:%s">%s × %d</span>' % (HEX[k], k, v)
-                             for k, v in Counter(h['jenis'] for h in hasil).most_common()), unsafe_allow_html=True)
-        L, R = st.columns([1.1, 1], gap="large")
-        L.image(tampil, caption="Seluruh cacat pada gambar (sesuai filter)", width='stretch')
-        with R:
-            if hasil_v:
-                pilih_no = st.selectbox("Peluang tiap kelas untuk", [h['no'] for h in hasil_v],
-                                        format_func=lambda n: "Cacat #%d · %s" % (n, hasil[n - 1]['jenis']))
-                hh = hasil[pilih_no - 1]
-                labs = [NAMA[int(c)] for c in hh['cls']]
-                order = np.argsort(hh['prob'])
-                fig, ax = plt.subplots(figsize=(5, 3.1))
-                ax.barh([labs[i] for i in order], hh['prob'][order] * 100,
-                        color=[HEX[labs[i]] if labs[i] == hh['jenis'] else PINK2 for i in order], height=.62)
-                for j, i in enumerate(order):
-                    ax.text(hh['prob'][i] * 100 + 1, j, "%.1f%%" % (hh['prob'][i] * 100), va='center', fontsize=9)
-                ax.set_xlim(0, 112)
-                ax.set_xlabel("peluang (%)")
-                ax.spines[['top', 'right']].set_visible(False)
-                ax.set_title("Cacat #%d → %s" % (hh['no'], hh['jenis']))
-                st.image(fig_png(fig), width='stretch')
-        st.write("")
-        cols = st.columns(2, gap="medium")
-        for idx, h in enumerate(hasil_v):
-            x1, y1, x2, y2 = h['box']
-            crop = zoom(test, h['box'])
-            with cols[idx % 2]:
-                c1, c2 = st.columns([1, 2.3])
-                c1.image(crop, width='stretch')
+        judul("Hasil prediksi per kandidat", "%d kandidat terklasifikasi Open atau Other Defect" % len(hasil))
+        st.image(tampil, caption="Kandidat hasil segmentasi dan prediksi Random Forest", use_container_width=True)
+        st.markdown(" ".join('<span class="chip c" style="--c:%s">%s × %d</span>' %
+            (HEX["open"] if k == "Open" else HEX["short"], k, n)
+            for k,n in Counter(h["jenis"] for h in hasil).most_common()), unsafe_allow_html=True)
+        df_result = pd.DataFrame([{
+            "No": h["no"], "Prediksi": h["jenis"], "Label": h["label"],
+            "Confidence (%)": round(h["conf"]*100,1),
+            "x1":h["box"][0],"y1":h["box"][1],"x2":h["box"][2],"y2":h["box"][3],
+            **h["fitur"]
+        } for h in hasil])
+        st.dataframe(df_result, use_container_width=True, hide_index=True)
+        st.caption("Open = indikasi jalur putus. Other Defect = cacat selain Open, bukan PCB normal.")
+        cols = st.columns(2)
+        for i,h in enumerate(hasil):
+            with cols[i%2]:
+                c1,c2=st.columns([1,2.3])
+                c1.image(zoom(P["test"],h["box"]), use_container_width=True)
                 c2.markdown(
                     '<div class="defect" style="--c:%s"><span class="bow">%s</span>'
-                    '<div class="no">Cacat #%d · kotak (%d,%d)–(%d,%d)</div>'
-                    '<div class="j">%s <span class="id">· %s</span></div>'
-                    '<div class="bar"><span style="width:%.0f%%"></span></div>'
-                    '<div style="font-size:.9rem">keyakinan <b>%.1f%%</b> — <i>%s</i></div></div>'
-                    % (HEX[h['jenis']], bow_svg(34, 22), h['no'], x1, y1, x2, y2, h['jenis'], LABEL_ID[h['jenis']],
-                       h['conf'] * 100, h['conf'] * 100, INFO[h['jenis']]), unsafe_allow_html=True)
-        st.write("")
+                    '<div class="no">Kandidat #%d · (%d,%d)–(%d,%d)</div>'
+                    '<div class="j">%s</div><div class="bar"><span style="width:%.0f%%"></span></div>'
+                    '<div>keyakinan <b>%.1f%%</b> — <i>%s</i></div></div>' %
+                    (HEX["open"] if h["label"]==1 else HEX["short"], bow_svg(34,22), h["no"],
+                     *h["box"], h["jenis"], h["conf"]*100, h["conf"]*100,
+                     "Indikasi jalur terputus." if h["label"]==1 else "Cacat selain Open; bukan PCB normal."),
+                    unsafe_allow_html=True)
         if st.button("💌 Simpan pengujian ini ke histori"):
-            baru = pd.DataFrame([{
-                'waktu': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                'gambar': nama, 'model': model_pilih, 'jumlah_cacat': len(hasil),
-                'jalur_putus': len(opens),
-                'jenis': ", ".join(h['jenis'] for h in hasil),
-                'keyakinan_rata2_%': round(float(np.mean([h['conf'] for h in hasil])) * 100, 1)}])
+            new = pd.DataFrame([{
+                "waktu": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "gambar": nama, "jumlah_kandidat": len(P["boxes"]),
+                "jalur_putus": len(opens), "other_defect": len(others),
+                "confidence_rata2_%": round(float(np.mean([h["conf"] for h in hasil]))*100,1)
+            }])
             if os.path.exists(HIST):
-                lama = pd.read_csv(HIST, dtype={'gambar': str})
-                baru = pd.concat([lama, baru], ignore_index=True)
-            baru.to_csv(HIST, index=False)
+                try: new = pd.concat([pd.read_csv(HIST), new], ignore_index=True)
+                except Exception: pass
+            new.to_csv(HIST, index=False)
             st.success("Tersimpan di histori ✦")
 
-# ---------------- TAB 4 : MATEMATIKA ----------------
 with tab4:
-    judul("Dasar matematika tiap tahap", "dari normalisasi sampai klasifikasi")
-    if P is None:
-        note("Pilih gambar dulu supaya tiap tahap bisa ditampilkan 🌸")
-    with st.expander("1. Normalisasi min-max", expanded=True):
-        st.latex(r"x' = \dfrac{x - x_{\min}}{x_{\max} - x_{\min}}")
-        st.markdown("Nilai piksel 0 sampai 255 dipetakan ke selang [0, 1] supaya gambar dengan pencahayaan berbeda tetap sebanding.")
+    judul("Dasar matematika tiap tahap", "mengikuti preprocessing dan fitur dari Colab")
+    with st.expander("1. Selisih citra dan threshold Otsu", expanded=True):
+        st.latex(r"D(x,y)=|T(x,y)-R(x,y)|")
+        st.markdown("Citra test dan template diburamkan Gaussian, lalu selisih absolut dipisahkan menggunakan threshold Otsu.")
         if P is not None:
-            x, y = st.columns(2)
-            x.image(gray2rgb(P['Nt']), caption="Test ternormalisasi", width='stretch')
-            y.image(gray2rgb(P['Nm']), caption="Template ternormalisasi", width='stretch')
-    with st.expander("2. Selisih citra"):
-        st.latex(r"D(x,y) = \left| T(x,y) - R(x,y) \right|")
-        st.markdown("Bagian yang sama bernilai mendekati 0 (gelap). Bagian yang berbeda, yaitu cacat, bernilai besar (terang).")
-        if P is not None:
-            st.image(gray2rgb(P['D']), caption="D = |Test − Template|", width=420)
-    with st.expander("3. Filter Gaussian (konvolusi)"):
-        st.latex(r"G = D * g,\qquad g(x,y) = \dfrac{1}{2\pi\sigma^{2}}\, e^{-\frac{x^{2}+y^{2}}{2\sigma^{2}}}")
-        st.latex(r"(D*g)(x,y)=\sum_{i}\sum_{j} D(i,j)\, g(x-i,\,y-j)")
-        st.markdown("Konvolusi menggeser kernel (matriks 5×5) ke seluruh gambar untuk meredam noise kecil.")
-        if P is not None:
-            st.image(gray2rgb(P['G']), caption="Hasil Gaussian", width=420)
-    with st.expander("4. Gradien dan operator Sobel"):
-        st.latex(r"\nabla f = \left(\dfrac{\partial f}{\partial x},\ \dfrac{\partial f}{\partial y}\right),\qquad |\nabla f| = \sqrt{f_x^{2} + f_y^{2}}")
-        st.latex(r"S_x=\begin{bmatrix}-1&0&1\\-2&0&2\\-1&0&1\end{bmatrix},\qquad S_y=S_x^{\top}")
-        st.markdown("Turunan parsial dihampiri dengan kernel Sobel. Nilai |∇f| yang besar menandai tepi jalur.")
-        if P is not None:
-            g = P['grad']
-            st.image(warnai(g / (g.max() + 1e-9), CMAP_HEAT), caption="Besar gradien |∇f| pada gambar test", width=420)
-    with st.expander("5. Ambang Otsu"):
-        st.latex(r"\sigma_B^{2}(t) = \omega_0(t)\,\omega_1(t)\,\big[\mu_0(t) - \mu_1(t)\big]^{2},\qquad t^{*} = \arg\max_{t}\ \sigma_B^{2}(t)")
-        st.markdown("Otsu mencari ambang t yang paling memisahkan dua kelompok piksel (latar dan cacat).")
-        if P is not None:
-            fig, ax = plt.subplots(figsize=(6.4, 2.8))
-            ax.hist(P['G8'].ravel(), bins=64, color=PINK2, edgecolor=ROSE, linewidth=.4)
-            ax.axvline(P['t'], color=SAGE3, ls="--", lw=2)
-            ax.set_yscale("log")
-            ax.text(P['t'] + 3, .85, " t = %.0f" % P['t'], color=SAGE3, transform=ax.get_xaxis_transform())
-            ax.set_xlabel("intensitas selisih (0–255)")
-            ax.set_ylabel("jumlah piksel (log)")
-            ax.spines[['top', 'right']].set_visible(False)
-            ax.set_title("Histogram selisih dan ambang t = %.0f" % P['t'])
-            st.image(fig_png(fig), width=620)
-    with st.expander("6. Morfologi (operasi himpunan)"):
-        st.latex(r"A \ominus B = \{z \mid B_z \subseteq A\},\qquad A \oplus B = \{z \mid B_z \cap A \neq \varnothing\}")
-        st.latex(r"A \circ B = (A \ominus B) \oplus B \quad \text{(opening)}")
-        st.markdown("Erosi lalu dilasi (opening) membuang bintik kecil. Dilasi tambahan menggabungkan potongan yang berdekatan.")
-        if P is not None:
-            x, y, z = st.columns(3)
-            x.image(P['m'], caption="Hasil ambang", width='stretch')
-            y.image(P['mo'], caption="Setelah opening", width='stretch')
-            z.image(P['mm'], caption="Setelah dilasi (penggabung)", width='stretch')
-    with st.expander("7. Fitur bentuk: geometri dan momen Hu"):
-        st.latex(r"\text{kebulatan} = \dfrac{4\pi A}{P^{2}},\qquad \eta_{pq} = \dfrac{\mu_{pq}}{\mu_{00}^{\,1+\frac{p+q}{2}}}")
-        st.markdown("Momen Hu adalah 7 kombinasi dari η yang nilainya tetap saat bentuk digeser, diputar, atau diperbesar.")
-        if hasil:
-            pn = st.selectbox("Pilih cacat untuk melihat vektor fiturnya", [h['no'] for h in hasil],
-                              format_func=lambda n: "Cacat #%d · %s" % (n, hasil[n - 1]['jenis']), key="fitur_no")
-            ff = hasil[pn - 1]['fitur']
-            z = (ff - M['mu']) / M['sd']
-            dff = pd.DataFrame({'fitur': NAMA_FITUR, 'nilai x': ff[:18], 'z-score': z[:18]}).round(4)
-            st.dataframe(dff, width='stretch', hide_index=True)
-            st.caption("Total vektor fitur = %d angka (18 fitur di atas ditambah 32 nilai HOG)." % len(ff))
-    with st.expander("8. Standardisasi dan PCA (aljabar linear)"):
-        st.latex(r"z = \dfrac{x-\mu}{\sigma},\qquad C = \dfrac{1}{n-1} Z^{\top} Z,\qquad C\,v_k = \lambda_k v_k")
-        st.latex(r"P = Z\,V_k \quad \text{(proyeksi ke komponen utama)}")
-        st.markdown("Pada eksperimen di Colab, 36 dari 50 komponen sudah menjaga 95% ragam data. "
-                    "Eigenvalue terbesar adalah 6,479, lalu 5,844, 3,757, 2,482, dan 2,404.")
-    with st.expander("9. Regresi softmax dan gradient descent"):
-        st.latex(r"p_k = \dfrac{e^{s_k}}{\sum_j e^{s_j}},\qquad s = A W")
-        st.latex(r"L = -\dfrac{1}{N}\sum_{i}\sum_{k} y_{ik}\ln p_{ik}")
-        st.latex(r"\dfrac{\partial L}{\partial W} = \dfrac{1}{N} A^{\top}(P - Y),\qquad W \leftarrow W - \eta\,\dfrac{\partial L}{\partial W}")
-        st.markdown("Saat W = 0 semua kelas bernilai 1/6, sehingga loss awal = ln 6 = 1,7918. Setelah 600 iterasi loss turun menjadi 0,7284.")
+            st.image(P["diff"], caption="Absolute difference", use_container_width=True)
+            st.image(P["binary"], caption="Mask Otsu", use_container_width=True)
+    with st.expander("2. Morfologi"):
+        st.latex(r"A\circ B=(A\ominus B)\oplus B")
+        st.markdown("Opening mengurangi noise kecil, closing menyambungkan bagian mask yang terputus.")
+        if P is not None: st.image(P["cleaned"], caption="Mask setelah opening + closing", use_container_width=True)
+    with st.expander("3. Delapan fitur model"):
+        st.dataframe(pd.DataFrame({"Fitur":FEATURE_COLUMNS}), use_container_width=True, hide_index=True)
+        st.latex(r"\text{extent}=\frac{A}{A_{box}},\quad \text{pixel density}=\frac{A}{A_{box}}")
+        st.caption("Pada definisi Colab saat ini, extent dan pixel_density dihitung dengan rumus yang sama.")
+    with st.expander("4. Makna label"):
+        st.markdown("**1 = Open** (jalur putus). **0 = Other Defect** (Short, Mousebite, Spur, Copper, Pin-hole). Other Defect bukan kelas PCB normal.")
 
-# ---------------- TAB 5 : EVALUASI MODEL ----------------
-acc = pd.DataFrame({'akurasi': M['acc']}).round(3)
 with tab5:
-    judul("Evaluasi model", "data uji 20% dari kotak label DeepPCB")
-    c1, c2 = st.columns([1, 1.6], gap="large")
-    with c1:
-        st.markdown('<div class="cameos" style="grid-template-columns:1fr">' + ''.join(
-            '<div class="cameo%s"><div class="v">%.1f%%</div><div class="k">%s</div></div>'
-            % (' alert' if k == model_pilih else '', v * 100, k) for k, v in M['acc'].items()) + '</div>',
-            unsafe_allow_html=True)
-    with c2:
-        pilih_m = st.selectbox("Confusion matrix untuk model", ["Random Forest", "SVM", "Softmax buatan sendiri"],
-                               index=0 if model_pilih == "Random Forest" else 1)
-        norm = st.toggle("Tampilkan proporsi per baris (recall)")
-        cm = {"Random Forest": M['cm_rf'], "SVM": M['cm_svm'], "Softmax buatan sendiri": M['cm_sm']}[pilih_m]
-        cmv = cm / cm.sum(1, keepdims=True) if norm else cm
-        fig, ax = plt.subplots(figsize=(6.2, 4.8))
-        sns.heatmap(cmv, annot=True, fmt='.2f' if norm else 'd', cmap=CMAP_ROSE, xticklabels=URUT, yticklabels=URUT,
-                    linewidths=1.5, linecolor=CREAM, cbar_kws={'shrink': .75}, ax=ax, annot_kws={'fontsize': 10})
-        for lbl in ax.get_yticklabels() + ax.get_xticklabels():
-            if lbl.get_text() == 'open':
-                lbl.set_color(ROSE2)
-                lbl.set_fontweight('bold')
-        ax.set_xlabel('Prediksi')
-        ax.set_ylabel('Sebenarnya')
-        ax.set_title("%s · akurasi %.3f" % (pilih_m, M['acc'][pilih_m]))
-        cm_png = fig_png(fig)
-        st.image(cm_png, width='stretch')
-    tp = np.diag(cm).astype(float)
-    kol, bar = cm.sum(0).astype(float), cm.sum(1).astype(float)
-    prec = np.divide(tp, kol, out=np.zeros_like(tp), where=kol > 0)
-    rec = np.divide(tp, bar, out=np.zeros_like(tp), where=bar > 0)
-    f1 = np.divide(2 * prec * rec, prec + rec, out=np.zeros_like(tp), where=(prec + rec) > 0)
-    met = pd.DataFrame({'precision': prec, 'recall': rec, 'F1': f1, 'jumlah uji': bar.astype(int)}, index=URUT).round(3)
-    L, R = st.columns([1.2, 1], gap="large")
-    with L:
-        st.dataframe(met, width='stretch')
-        st.latex(r"\text{Precision}=\dfrac{TP}{TP+FP},\quad \text{Recall}=\dfrac{TP}{TP+FN},\quad F_1=\dfrac{2PR}{P+R}")
-    with R:
-        fig, ax = plt.subplots(figsize=(4.6, 3.2))
-        xs = np.arange(6)
-        ax.bar(xs - .2, prec, .38, color=SAGE, label='precision')
-        ax.bar(xs + .2, rec, .38, color=PINK2, label='recall')
-        ax.set_xticks(xs, URUT, rotation=25, fontsize=8.5)
-        ax.set_ylim(0, 1.25)
-        ax.legend(frameon=False, fontsize=8.5, ncols=2, loc='upper center')
-        ax.spines[['top', 'right']].set_visible(False)
-        ax.set_title("Precision & recall per kelas")
-        st.image(fig_png(fig), width='stretch')
-    o = URUT.index('open')
-    note("<b>Kelas target (open / jalur putus)</b> pada %s: precision %.3f, recall %.3f, F1 %.3f dari %d sampel uji."
-         % (pilih_m, prec[o], rec[o], f1[o], int(bar[o])))
-    off = sorted([(cm[i, j], URUT[i], URUT[j]) for i in range(6) for j in range(6) if i != j], reverse=True)
-    st.markdown("**Kesalahan paling sering:** " + ", ".join("%s dikira %s (%d kali)" % (b, c, a) for a, b, c in off[:3]))
-    with st.expander("Kamus jenis cacat"):
-        st.dataframe(pd.DataFrame({'jenis': URUT, 'nama': [LABEL_ID[k] for k in URUT],
-                                   'penjelasan': [INFO[k] for k in URUT]}), width='stretch', hide_index=True)
-    st.caption("Evaluasi memakai kotak cacat dari label DeepPCB (20% data uji). Detektor otomatis belum dievaluasi terpisah.")
+    judul("Informasi model", "model Random Forest yang diekspor dari Google Colab Tahap 12")
+    st.markdown('<div class="cameos" style="grid-template-columns:repeat(2,1fr)">'
+                '<div class="cameo"><div class="v">8</div><div class="k">fitur input</div></div>'
+                '<div class="cameo"><div class="v">2</div><div class="k">label keluaran</div></div></div>', unsafe_allow_html=True)
+    st.dataframe(pd.DataFrame({"Fitur":FEATURE_COLUMNS}), use_container_width=True, hide_index=True)
+    note("<b>Catatan evaluasi:</b> aplikasi tidak menampilkan angka akurasi palsu. Akurasi, precision, recall, dan F1 harus diambil dari hasil evaluasi Colab pada split uji.")
+    if M is not None:
+        st.write("Kelas yang tersimpan dalam model:", list(map(int, M.classes_)))
 
-# ---------------- TAB 6 : HISTORI & LAPORAN ----------------
 with tab6:
     judul("Histori pengujian & laporan")
     if hasil:
-        dfh = pd.DataFrame([{'no': h['no'], 'jenis': h['jenis'], 'keyakinan_%': round(h['conf'] * 100, 1),
-                             'x1': h['box'][0], 'y1': h['box'][1], 'x2': h['box'][2], 'y2': h['box'][3]} for h in hasil])
-        st.markdown("**Ekspor hasil gambar saat ini**")
-        e1, e2, _ = st.columns([1, 1, 1.2])
-        e1.download_button("⬇ Gambar hasil (PNG)", png_bytes(tampil), "hasil_deteksi.png", mime="image/png")
-        e2.download_button("⬇ Tabel cacat (CSV)", dfh.to_csv(index=False), "cacat_gambar_ini.csv")
+        dfh = pd.DataFrame([{
+            "no":h["no"], "jenis":h["jenis"], "keyakinan_%":round(h["conf"]*100,1),
+            "x1":h["box"][0],"y1":h["box"][1],"x2":h["box"][2],"y2":h["box"][3]
+        } for h in hasil])
+        st.download_button("⬇ Gambar hasil (PNG)", png_bytes(tampil), "hasil_deteksi.png", mime="image/png")
+        st.download_button("⬇ Tabel cacat (CSV)", csv_bytes(dfh), "cacat_gambar_ini.csv")
     if os.path.exists(HIST):
-        h = pd.read_csv(HIST, dtype={'gambar': str})
-        L, R = st.columns([1.5, 1], gap="large")
-        with L:
-            st.dataframe(h, width='stretch', hide_index=True)
-        with R:
-            fig, ax = plt.subplots(figsize=(4.4, 3))
-            xs = np.arange(len(h))
-            ax.bar(xs, h['jumlah_cacat'], .55, color=SAGEL, label='total cacat')
-            ax.set_xlim(-.8, max(len(h), 4) - .2)
-            if 'jalur_putus' in h:
-                ax.bar(xs, h['jalur_putus'], .55, color=ROSE, label='jalur putus')
-            ax.set_xticks(xs, [str(g)[:8] for g in h['gambar']], rotation=40, fontsize=7.5)
-            ax.legend(frameon=False, fontsize=8)
-            ax.spines[['top', 'right']].set_visible(False)
-            ax.set_title("Cacat per pengujian")
-            hist_png = fig_png(fig)
-            st.image(hist_png, width='stretch')
-        d1, d2, d3 = st.columns(3)
-        d1.download_button("⬇ Unduh histori (CSV)", h.to_csv(index=False), "histori_pengujian.csv")
-
-        def b64(bts):
-            return base64.b64encode(bts).decode()
-        img_html = ""
-        if hasil:
-            img_html = ("<h2>Gambar terakhir: %s</h2><img src='data:image/png;base64,%s'>"
-                        "<h3>Rincian cacat</h3>%s" % (nama, b64(png_bytes(tampil)), dfh.to_html(index=False)))
-        rep = (
-            "<html><head><meta charset='utf-8'><title>Laporan PCB Atelier</title><style>"
-            "body{font-family:Georgia,serif;max-width:920px;margin:2rem auto;padding:2rem 2.4rem;background:#FBF7EC;color:#3D4527;"
-            "border:2px solid #97A35A;border-radius:28px;box-shadow:0 0 0 8px #F7D3D8}"
-            "h1{font-style:italic;text-align:center;color:#3D4527;border-bottom:2px dotted #EFA9B6;padding-bottom:.6rem}"
-            "h2,h3{color:#C9637E}table{border-collapse:collapse;width:100%%;margin:.6rem 0}"
-            "th{background:#97A35A;color:#fff;padding:6px}td{border-bottom:1px solid #C9D1A3;padding:5px;text-align:center}"
-            "img{max-width:100%%;border:4px solid #fff;outline:2px solid #97A35A;border-radius:12px}"
-            ".k{display:inline-block;background:#F7D3D8;border-radius:999px;padding:.2rem .9rem;margin:.2rem}"
-            ".foot{text-align:center;font-style:italic;color:#6F7656;margin-top:2rem}</style></head><body>"
-            "<h1>Laporan Deteksi Jalur PCB Putus</h1>"
-            "<p style='text-align:center'><span class='k'>Dataset: DeepPCB</span><span class='k'>Model aktif: %s</span>"
-            "<span class='k'>Dibuat: %s</span></p>"
-            "<h2>Akurasi model</h2>%s<h3>Confusion matrix (%s)</h3><img src='data:image/png;base64,%s'>"
-            "<h2>Histori pengujian</h2>%s%s"
-            "<p class='foot'>Metode: thresholding (Otsu) + morfologi + fitur bentuk (geometri, momen Hu, HOG) + RF/SVM.<br>"
-            "Prototipe indikatif, bukan sertifikasi alat.</p></body></html>"
-            % (model_pilih, datetime.datetime.now().strftime('%Y-%m-%d %H:%M'), acc.to_html(), pilih_m, b64(cm_png),
-               h.to_html(index=False), img_html))
-        d2.download_button("⬇ Unduh laporan (HTML)", rep, "laporan_pcb.html", mime="text/html")
-        if d3.button("🗑 Hapus histori"):
-            os.remove(HIST)
-            st.rerun()
+        try:
+            hist = pd.read_csv(HIST)
+            st.dataframe(hist, use_container_width=True, hide_index=True)
+            st.download_button("⬇ Unduh histori (CSV)", csv_bytes(hist), "histori_pengujian.csv")
+            if st.button("🗑 Hapus histori"):
+                os.remove(HIST)
+                st.rerun()
+        except Exception as exc:
+            st.warning("Histori tidak dapat dibaca: %s" % exc)
     else:
-        note("Belum ada histori. Lakukan pengujian lalu klik <b>Simpan pengujian ini ke histori</b> di tab Hasil Prediksi.")
-    st.caption("Histori di server gratis bisa hilang saat restart, jadi unduh CSV-nya sebelum dikumpulkan.")
+        note("Belum ada histori. Lakukan pengujian lalu simpan hasilnya.")
 
 st.markdown('<div class="footer"><div class="vine"></div>%s<div class="n">PCB Atelier</div>'
             '✦ Prototipe indikatif, bukan sertifikasi alat · Dataset DeepPCB ✦</div>' % flower_icon(40),
