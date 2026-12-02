@@ -7,6 +7,8 @@ Prototipe indikatif, bukan sertifikasi alat.
 """
 import streamlit as st, numpy as np, pandas as pd, cv2, joblib, os, io, base64, datetime, math
 import matplotlib
+import os
+import joblib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt, seaborn as sns
 from matplotlib.colors import LinearSegmentedColormap
@@ -318,14 +320,44 @@ def note(html):
 
 # =====================================================  MODEL  =====================================================
 
+# =====================================================
+# MEMUAT MODEL RANDOM FOREST
+# =====================================================
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+
+MODEL_PATH = os.path.join(
+    BASE,
+    "models",
+    "pcb_classifier.pkl"
+)
 
 @st.cache_resource
-def muat():
-    return joblib.load(os.path.join(BASE, 'model.pkl'))
+def muat_model():
+    if not os.path.exists(MODEL_PATH):
+        raise FileNotFoundError(
+            f"File model tidak ditemukan: {MODEL_PATH}. "
+            "Pastikan pcb_classifier.pkl sudah diunggah "
+            "ke folder models pada GitHub."
+        )
+
+    data_model = joblib.load(MODEL_PATH)
+
+    # Model disimpan sebagai dictionary pada notebook Tahap 12
+    if isinstance(data_model, dict):
+        model = data_model["model"]
+        feature_columns = data_model["feature_columns"]
+    else:
+        raise ValueError(
+            "Format file model tidak sesuai. "
+            "Model harus berupa dictionary berisi "
+            "'model' dan 'feature_columns'."
+        )
+
+    return model, feature_columns
 
 
-M = muat()
-
+M, FEATURE_COLUMNS = muat_model()
 # =====================================================  PENGOLAHAN CITRA  =====================================================
 
 
