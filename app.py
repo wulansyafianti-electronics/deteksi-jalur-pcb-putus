@@ -476,6 +476,17 @@ def png_bytes(rgb):
 def csv_bytes(df):
     return df.to_csv(index=False).encode("utf-8-sig")
 
+# TAMBAHKAN FUNGSI INI DI BAWAH csv_bytes()
+def warnai(gambar, cmap):
+    gambar = np.asarray(gambar, dtype=np.float32)
+    gambar = np.nan_to_num(gambar, nan=0.0)
+    gambar = np.clip(gambar, 0.0, 1.0)
+
+    warna = cmap(gambar)
+    warna = (warna[:, :, :3] * 255).astype(np.uint8)
+
+    return warna
+
 # ===================================================== SIDEBAR — tema asli dipertahankan =====================================================
 with st.sidebar:
     st.markdown('<div class="side-logo">%s<div class="n">PCB Atelier</div><div class="s">panel pengaturan</div></div>' % bow_svg(52, 34), unsafe_allow_html=True)
