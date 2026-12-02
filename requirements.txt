@@ -1,10 +1,10 @@
 streamlit
-opencv-python-head
+opencv-python-headless
 numpy
 pandas
-joblib
-scikit-learn
 matplotlib
-seaborn
+scikit-learn
 scikit-image
+joblib
 Pillow
+seaborn
